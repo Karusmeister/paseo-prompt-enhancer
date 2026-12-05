@@ -15,3 +15,19 @@ export function goalCommand(result: string): string {
   if (!objective || /^(pause|resume|clear)$/i.test(objective)) throw new Error("The provider did not return a goal objective.");
   return `/goal ${objective}`;
 }
+
+export interface Improvement {
+  readonly previous: string;
+  readonly result: string;
+}
+
+/** The last improvement made in a new-agent composer, so its Undo action can restore the draft. */
+export function createUndoStore() {
+  let value: Improvement | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: (): Improvement | null => value,
+    set(next: Improvement | null): void { value = next; for (const listener of listeners) listener(); },
+    subscribe(listener: () => void): () => void { listeners.add(listener); return () => { listeners.delete(listener); }; },
+  };
+}

@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useSettings, useSubscription, type PluginButtonContentProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
-import { TextInput } from "@getpaseo/plugin/client/ui";
+import { useComposer, useSettings, useSubscription, type PluginButtonContentProps, type PluginButtonRegistration, type PluginClientContext } from "@getpaseo/plugin/client";
+import { Action, TextInput } from "@getpaseo/plugin/client/ui";
 import { settingsRpc } from "@getpaseo/plugin";
 import { enhancementStatus, startEnhancement } from "../shared/enhance";
-import { preferences, settingsSchema, visibilityChanges, type Presentation } from "../shared/settings";
-import { applyImprovement, goalCommand } from "./draft";
+import { preferences, settingsSchema, visibilityChanges, type Preferences, type Presentation } from "../shared/settings";
+import { applyImprovement, createUndoStore, goalCommand, type DraftTarget } from "./draft";
 import { createVisibilityState } from "./visibility";
 import { applyPresentation } from "./presentation";
 
@@ -16,6 +16,7 @@ export function registerActions(client: PluginClientContext): { cleanup(): void;
   const busy = new Set<string>();
   const previous = new Map<string, string>();
   const lifetime = new AbortController();
+  const draftUndo = createUndoStore();
   let presentation: Presentation = { showQuick: false, showAdvanced: false, showGoal: false, quickLabel: "Prompt Import", advancedLabel: "Prompt Advance", goalLabel: "Goal Improve" };
 
   const visibility = createVisibilityState<Presentation>((value) => {
@@ -29,33 +30,45 @@ export function registerActions(client: PluginClientContext): { cleanup(): void;
     return null;
   }
   const removeSettingsBridge = client.addComposerItem({ id: "settings-bridge", Component: SettingsBridge });
+  const removeDraftItems = [
+    client.addComposerItem({ id: "draft-quick", Component: DraftQuick }),
+    client.addComposerItem({ id: "draft-goal", Component: DraftGoal }),
+    client.addComposerItem({ id: "draft-undo", Component: DraftUndo }),
+  ];
   void visibility.loadInitial(async () => {
     const result = await client.rpc(settingsRpc(preferences.id).read, {});
     if (result.status !== "ready") throw new Error(result.error);
     return settingsSchema.parse(result.values);
   }).catch((error: unknown) => { if (!lifetime.signal.aborted) console.error("Prompt Enhancer settings unavailable", error); });
 
-  async function run(workspaceId: string, agentId: string, instruction: string, historyLimit: number, includeTools: boolean, format: (text: string) => string = (text) => text): Promise<void> {
-    if (busy.has(agentId)) throw new Error("An enhancement is already running.");
-    const initial = client.composers({ agentId })[0];
+  /** Sends the composer's draft for improvement, writes the result back and returns the draft it replaced. */
+  async function improve(target: () => DraftTarget | undefined, request: { workspaceId?: string; agentId?: string; instruction: string; historyLimit: number; includeTools: boolean }, format: (text: string) => string = (text) => text): Promise<{ previous: string; result: string }> {
+    const initial = target();
     if (!initial?.prompt.trim()) throw new Error("Write a prompt first.");
+    const { operationId } = await client.rpc(startEnhancement, { ...request, draft: initial.prompt });
+    const deadline = Date.now() + 180_000;
+    let text: string | null = null;
+    while (Date.now() < deadline && !lifetime.signal.aborted) {
+      const result = await client.rpc(enhancementStatus, { operationId });
+      if (result.status === "error") throw new Error(result.message);
+      if (result.status === "complete") { text = result.text; break; }
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+    }
+    if (text === null) throw new Error("The enhancement did not complete in time.");
+    const current = target();
+    if (!current || lifetime.signal.aborted) throw new Error("This composer is no longer available.");
+    const result = format(text);
+    return { previous: applyImprovement(current, result), result };
+  }
+
+  async function run(workspaceId: string, agentId: string, instruction: string, historyLimit: number, includeTools: boolean, format?: (text: string) => string): Promise<void> {
+    if (busy.has(agentId)) throw new Error("An enhancement is already running.");
     busy.add(agentId);
     registrations.get(agentId)?.quick.update({ disabled: true });
     registrations.get(agentId)?.goal.update({ disabled: true });
     try {
-      const { operationId } = await client.rpc(startEnhancement, { workspaceId, agentId, draft: initial.prompt, instruction, historyLimit, includeTools });
-      const deadline = Date.now() + 180_000;
-      let text: string | null = null;
-      while (Date.now() < deadline && !lifetime.signal.aborted) {
-        const result = await client.rpc(enhancementStatus, { operationId });
-        if (result.status === "error") throw new Error(result.message);
-        if (result.status === "complete") { text = result.text; break; }
-        await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
-      }
-      if (text === null) throw new Error("The enhancement did not complete in time.");
-      const current = client.composers({ agentId })[0];
-      if (!current || lifetime.signal.aborted) throw new Error("This composer is no longer available.");
-      previous.set(agentId, applyImprovement(current, format(text)));
+      const { previous: text } = await improve(() => client.composers({ agentId })[0], { workspaceId, agentId, instruction, historyLimit, includeTools }, format);
+      previous.set(agentId, text);
       registrations.get(agentId)?.undo.update({ visible: true });
     } finally {
       busy.delete(agentId);
@@ -64,20 +77,63 @@ export function registerActions(client: PluginClientContext): { cleanup(): void;
     }
   }
 
-  async function quick(workspaceId: string, agentId: string): Promise<void> {
+  async function readSettings(): Promise<Preferences> {
     const stored = await client.rpc(settingsRpc(preferences.id).read, {});
     if (stored.status !== "ready") throw new Error(stored.error);
-    const settings = settingsSchema.parse(stored.values);
+    return settingsSchema.parse(stored.values);
+  }
+
+  function quickInstruction(settings: Preferences): string {
     const scenario = settings.scenarios.find((item) => item.id === settings.defaultScenario);
     if (!scenario) throw new Error("Choose a default scenario in settings.");
-    await run(workspaceId, agentId, scenario.instruction, settings.historyLimit, settings.includeTools);
+    return scenario.instruction;
+  }
+
+  async function quick(workspaceId: string, agentId: string): Promise<void> {
+    const settings = await readSettings();
+    await run(workspaceId, agentId, quickInstruction(settings), settings.historyLimit, settings.includeTools);
   }
 
   async function goal(workspaceId: string, agentId: string): Promise<void> {
-    const stored = await client.rpc(settingsRpc(preferences.id).read, {});
-    if (stored.status !== "ready") throw new Error(stored.error);
-    const settings = settingsSchema.parse(stored.values);
+    const settings = await readSettings();
     await run(workspaceId, agentId, settings.goalInstruction, settings.goalHistoryLimit, settings.goalIncludeTools, goalCommand);
+  }
+
+  // Composer pills only exist for running agents, so the first prompt of a new agent (and the
+  // New workspace screen) gets the same actions as composer items, which Paseo renders there too.
+  function useDraftComposer() {
+    const composer = useComposer();
+    const settings = useSettings(preferences);
+    const live = useRef(composer);
+    live.current = composer;
+    const visible = composer.context !== "agent" && settings.status === "ready";
+    return { composer, live, settings: visible ? settings.values : null };
+  }
+
+  function DraftQuick() {
+    const { live, settings } = useDraftComposer();
+    if (!settings?.showQuick) return null;
+    return <Action title={settings.quickLabel} icon="Sparkles" onPress={async () => {
+      const current = await readSettings();
+      draftUndo.set(await improve(() => live.current, { instruction: quickInstruction(current), historyLimit: 0, includeTools: false }));
+    }} />;
+  }
+
+  function DraftGoal() {
+    const { live, settings } = useDraftComposer();
+    if (!settings?.showGoal) return null;
+    return <Action title={settings.goalLabel} icon="Target" onPress={async () => {
+      const current = await readSettings();
+      draftUndo.set(await improve(() => live.current, { instruction: current.goalInstruction, historyLimit: 0, includeTools: false }, goalCommand));
+    }} />;
+  }
+
+  function DraftUndo() {
+    const { composer, live, settings } = useDraftComposer();
+    const last = useSyncExternalStore(draftUndo.subscribe, draftUndo.get, draftUndo.get);
+    // Offer undo only while this composer still holds the improved text.
+    if (!settings || !last || composer.prompt !== last.result) return null;
+    return <Action title="Undo prompt improvement" icon="Undo2" onPress={() => { live.current.setPrompt(last.previous); draftUndo.set(null); }} />;
   }
 
   function Advanced(props: PluginButtonContentProps) {
@@ -135,6 +191,6 @@ export function registerActions(client: PluginClientContext): { cleanup(): void;
   }).catch((error: unknown) => { if (!lifetime.signal.aborted) console.error("Prompt Enhancer agent observation failed", error); });
   return {
     setPresentation,
-    cleanup() { lifetime.abort(); visibility.close(); removeSettingsBridge(); for (const id of registrations.keys()) remove(id); },
+    cleanup() { lifetime.abort(); visibility.close(); removeSettingsBridge(); for (const removeItem of removeDraftItems) removeItem(); for (const id of registrations.keys()) remove(id); },
   };
 }

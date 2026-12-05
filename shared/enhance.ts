@@ -4,8 +4,9 @@ import { z } from "zod";
 export const startEnhancement = defineRpc({
   name: "enhance.start",
   input: z.object({
-    workspaceId: z.string().min(1),
-    agentId: z.string().min(1),
+    // Both are absent for the first prompt of a new agent, which has no agent or history yet.
+    workspaceId: z.string().min(1).optional(),
+    agentId: z.string().min(1).optional(),
     draft: z.string().refine((value) => value.trim().length > 0),
     instruction: z.string().refine((value) => value.trim().length > 0),
     historyLimit: z.number().int().nonnegative().safe(),
