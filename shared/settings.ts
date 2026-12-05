@@ -27,7 +27,7 @@ const scenarioSchema = z.object({
 export const settingsSchema = z.object({
   provider: z.string().default(""),
   model: z.string().default(""),
-  claudeFastMode: z.boolean().default(false),
+  claudeFastMode: z.boolean().default(true),
   defaultScenario: z.string().default("readability"),
   scenarios: z.array(scenarioSchema).default(() => [...scenarioTemplates.map((scenario) => ({ ...scenario })), { ...dshScenario }, { ...openaiScenario }]),
   historyLimit: z.number().int().nonnegative().safe().default(0),

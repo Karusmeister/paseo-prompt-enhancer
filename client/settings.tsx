@@ -8,7 +8,8 @@ export function Settings({ theme, onSaved }: PluginSurfaceProps & { onSaved(valu
   const settings = useSettings(preferences);
   const paseo = usePaseo();
   const [draft, setDraft] = useState<Preferences | null>(null);
-  const [revision, setRevision] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [catalog, setCatalog] = useState<Array<{ provider: string; label: string; models: Array<{ id: string; label: string }> }>>([]);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -19,19 +20,35 @@ export function Settings({ theme, onSaved }: PluginSurfaceProps & { onSaved(valu
     return () => { active = false; };
   }, [paseo]);
   useEffect(() => {
-    if (settings.status === "ready" && draft === null) { setDraft(settings.values); setRevision(settings.revision); }
+    if (settings.status === "ready" && draft === null) setDraft(settings.values);
   }, [settings, draft]);
+  // Every change is saved automatically, shortly after the last edit. Saves run one at a time and
+  // always use the revision of the previous save, so quick edits do not conflict with each other.
+  const revision = settings.status === "ready" ? settings.revision : null;
+  useEffect(() => {
+    if (!dirty || !draft || revision === null || settings.saving) return;
+    const parsed = settingsSchema.safeParse(draft);
+    if (!parsed.success) { setError(parsed.error.issues.map((issue) => issue.message).join("\n")); return; }
+    const timer = setTimeout(() => {
+      setDirty(false);
+      void settings.save(parsed.data, revision).then((ok) => {
+        if (ok) { onSaved(parsed.data); setError(""); setSaved(true); }
+        else setError("Could not save settings. Another client may have changed them; reopen this screen and try again.");
+      });
+    }, 400);
+    return () => { clearTimeout(timer); };
+  // settings.save is recreated on every render; the effect only needs to rerun when these change.
+  }, [draft, dirty, revision, settings.saving]);
   if (settings.status !== "ready" || !draft) return <Text style={{ color: theme.colors.foreground }}>{settings.status === "error" || settings.status === "invalid" ? settings.error : "Loading settings…"}</Text>;
-  const update = (patch: Partial<Preferences>) => setDraft({ ...draft, ...patch });
+  const update = (patch: Partial<Preferences>) => { setDraft((current) => current && { ...current, ...patch }); setDirty(true); setSaved(false); };
   const scenarios = draft.scenarios;
   const models = catalog.find((entry) => entry.provider === draft.provider)?.models ?? [];
-  const save = async () => {
-    if (await settings.save(draft, revision)) { onSaved(settingsSchema.parse(draft)); setDraft(null); setError(""); }
-    else setError("Could not save settings. Reload and review your changes if another client changed them.");
-  };
+  const status = error ? error : settings.saving || dirty ? "Saving…" : saved ? "Saved" : "Changes save automatically.";
+  const statusLine = <Text style={{ color: error ? theme.colors.statusDanger : theme.colors.foregroundMuted, paddingHorizontal: 4 }}>{status}</Text>;
   return <View style={{ gap: 16 }}>
+    {statusLine}
     <SettingsSection title="Model"><SettingsCard>
-      <SettingsSelect label="Provider" hint="Claude is recommended for fast rewriting. Other providers may take longer and use more tokens." value={draft.provider} options={catalog.map((entry) => ({ label: entry.label, value: entry.provider }))} onValueChange={(provider) => update({ provider, model: "" })} />
+      <SettingsSelect label="Provider" hint="Claude is recommended for fast rewriting. Other providers may take longer and use more tokens." value={draft.provider} options={catalog.map((entry) => ({ label: entry.label, value: entry.provider }))} onValueChange={(provider) => update({ provider, model: catalog.find((entry) => entry.provider === provider)?.models[0]?.id ?? "" })} />
       {draft.provider === "claude" ? <SettingsSwitch label="Fast Claude CLI mode" hint="Uses the host’s Claude CLI and authentication. Custom Paseo provider commands and environment settings do not apply." value={draft.claudeFastMode} onValueChange={(claudeFastMode) => update({ claudeFastMode })} /> : null}
       <SettingsSelect label="Model" value={draft.model} options={models.map((model) => ({ label: model.label, value: model.id }))} onValueChange={(model) => update({ model })} />
       <SettingsSelect label="Default scenario" disabled={scenarios.length === 0} value={draft.defaultScenario} options={scenarios.map((scenario) => ({ label: scenario.name, value: scenario.id }))} onValueChange={(defaultScenario) => update({ defaultScenario })} />
@@ -75,7 +92,6 @@ export function Settings({ theme, onSaved }: PluginSurfaceProps & { onSaved(valu
       <SettingsAction label="Add a scenario" actionLabel="Add" onPress={() => { let id = `custom-${Date.now()}`; while (draft.scenarios.some((scenario) => scenario.id === id)) id += "-1"; update({ scenarios: [...draft.scenarios, { id, name: "New scenario", instruction: "Rewrite the prompt." }], defaultScenario: draft.defaultScenario || id }); }} />
     </SettingsCard></SettingsSection>
     <Text style={{ color: theme.colors.foregroundMuted, paddingHorizontal: 4, lineHeight: 20 }}>The selected provider receives the draft and selected history. With Claude fast mode enabled, the host’s Claude CLI runs without tools or saved sessions. Otherwise a background agent uses the selected provider’s normal permissions and history retention.</Text>
-    {error || settings.saveError ? <Text style={{ color: theme.colors.statusDanger }}>{error || settings.saveError}</Text> : null}
-    <SettingsAction label="Save settings" actionLabel="Save" disabled={settings.saving} onPress={() => { void save(); }} />
+    {statusLine}
   </View>;
 }

@@ -65,8 +65,19 @@ test("reads older pages only until the requested history is available", async ()
 
 test("Claude uses the configured Paseo provider when fast CLI mode is disabled", async () => {
   const fixture = fake("idle", "Improved");
-  const claude = settingsSchema.parse({ provider: "claude", model: "claude-sonnet-5" });
-  assert.equal(claude.claudeFastMode, false);
+  const claude = settingsSchema.parse({ provider: "claude", model: "claude-sonnet-5", claudeFastMode: false });
   assert.equal(await runEnhancement(fixture.api, input, claude), "Improved");
   assert.deepEqual(fixture.events, ["create", "archive"]);
+});
+
+test("fast Claude CLI mode is on by default", () => {
+  assert.equal(settingsSchema.parse({}).claudeFastMode, true);
+});
+
+test("a new agent's first prompt skips history and needs fast mode when there is no workspace", async () => {
+  const fixture = fake("idle", "Improved");
+  const draft: EnhanceInput = { draft: "Draft", instruction: "Clarify", historyLimit: 500, includeTools: true };
+  assert.equal(await readHistory(fixture.api, draft), "");
+  await assert.rejects(runEnhancement(fixture.api, draft, settings), /Fast Claude CLI mode/);
+  assert.deepEqual(fixture.events, []);
 });
