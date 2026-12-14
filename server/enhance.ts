@@ -1,3 +1,7 @@
+import { mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { PaseoWorkspaceHandle } from "@getpaseo/client";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { selectHistory, type HistoryEntry } from "./history";
 import type { Preferences } from "../shared/settings";
@@ -49,9 +53,26 @@ export async function runEnhancement(paseo: PaseoApi, input: EnhanceInput, setti
     JSON.stringify({ instruction: input.instruction, history, draft: input.draft }),
   ].join("\n\n");
   if (settings.provider === "claude" && settings.claudeFastMode) return runClaude(prompt, settings.model, signal);
-  if (!input.workspaceId) throw new Error("Improving the first prompt of a new agent needs Claude with Fast Claude CLI mode. Turn it on in Prompt Enhancer settings.");
-  const helper = await paseo.workspaces.ref(input.workspaceId).agents.create({
-    config: { provider: `${settings.provider}/${settings.model}` },
+  const provider = `${settings.provider}/${settings.model}`;
+  if (input.workspaceId) return runHelper(paseo.workspaces.ref(input.workspaceId), provider, prompt);
+
+  // Draft composers have no workspace ID. Reuse one project directory, but give each
+  // request its own background workspace so concurrent rewrites can archive independently.
+  const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const path = join(home, "plugin-data", "prompt-enhancer");
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const workspace = await paseo.workspaces.create({ source: { kind: "directory", path }, background: true });
+  try {
+    return await runHelper(workspace, provider, prompt);
+  } finally {
+    const { error } = await workspace.archive();
+    if (error) throw new Error(`Could not archive the Prompt Enhancer workspace: ${error}`);
+  }
+}
+
+async function runHelper(workspace: PaseoWorkspaceHandle, provider: string, prompt: string): Promise<string> {
+  const helper = await workspace.agents.create({
+    config: { provider },
     background: true,
     title: "Prompt Enhancer",
     labels: { "prompt-enhancer": "helper" },

@@ -54,5 +54,6 @@ test("enabled Claude fast mode routes enhancement through the CLI", async () => 
     const input = {workspaceId:'workspace',agentId:'agent',draft:'draft',instruction:'clarify',historyLimit:0,includeTools:false};
     const api = {} as Parameters<typeof runEnhancement>[0];
     assert.equal(await runEnhancement(api, input, settings), 'Improved');
+    assert.equal(await runEnhancement(api, { ...input, workspaceId: undefined, agentId: undefined }, settings), 'Improved');
   });
 });
