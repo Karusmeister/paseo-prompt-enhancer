@@ -1,13 +1,13 @@
 import { mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { PaseoWorkspaceHandle } from "@getpaseo/client";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { selectHistory, type HistoryEntry } from "./history";
 import type { Preferences } from "../shared/settings";
 import { runClaude } from "./claude";
 
 type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoWorkspaceHandle = ReturnType<PaseoApi["workspaces"]["ref"]>;
 type TimelineRefetchOptions = NonNullable<Parameters<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["refetch"]>[0]>;
 
 export interface EnhanceInput {
